@@ -1,0 +1,40 @@
+name: Telegram AI Vision Bot
+
+on:
+  schedule:
+    - cron: "0 */5 * * *"   # start ulang tiap 5 jam (UTC)
+  workflow_dispatch:
+
+concurrency:
+  group: tg-bot
+  cancel-in-progress: false   # satu bot aktif saja, run baru antre
+
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run bot (auto restart bila crash)
+        env:
+          AI_BASE_URL: https://garinc.my.id
+          AI_ENDPOINT: /v1/chat/completions
+          AI_MODEL: claude-opus-5
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          END=$(( $(date +%s) + 17400 ))   # 4 jam 50 menit
+          export DEADLINE=$END
+          while [ "$(date +%s)" -lt "$END" ]; do
+            python -u bot.py || echo "Bot crash, restart 5 detik..."
+            sleep 5
+          done
