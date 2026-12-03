@@ -27,12 +27,12 @@ Langkah:
 Aturan ketat:
 - prob_buy + prob_sell = 100. Jika TF saling bertentangan atau market sideways, peluang dibuat mendekati seimbang.
 - signal = keputusan eksekusi SEKARANG. BUY/SELL hanya bila sisi dominan searah HTF + struktur dan ada konfirmasi di LTF; selain itu WAIT.
-- setup = rencana terbaik untuk sisi dengan peluang lebih besar. SELALU isi setup walau signal=WAIT (sebagai skenario bersyarat), dengan tipe order (limit/stop/market) yang paling masuk akal.
+- setup = rencana terbaik untuk sisi dengan peluang lebih besar. SELALU isi setup walau signal=WAIT (sebagai skenario bersyarat), dengan tipe order (limit/stop/market) yang paling masuk akal. Isi trigger dengan syarat konkret yang harus terpenuhi sebelum entry (zona harga + pola candle/TF konfirmasi), contoh: "Tunggu retest 3677-3680 + candle M5 bullish close".
 - SL di balik struktur/zona invalidasi. TP1 & TP2 di level likuiditas/zona berlawanan. RR TP1 minimal 1.5.
 - Semua harga harus sesuai skala sumbu chart. Jangan mengarang angka yang tidak terbaca.
 - Jika gambar bukan chart, bukan market yang sama, atau dua gambar punya timeframe sama, set chart_valid=false dan signal=WAIT.
 - Jawab HANYA JSON valid tanpa teks lain:
-{"chart_valid":true|false,"last_price":number,"tf":[{"tf":"H4","bias":"bullish|bearish|range","note":"maks 12 kata"},{"tf":"H1","bias":"...","note":"..."},{"tf":"M15","bias":"...","note":"..."}],"prob_buy":0-100,"prob_sell":0-100,"signal":"BUY|SELL|WAIT","setup":{"side":"BUY|SELL","order":"buy limit|sell limit|buy stop|sell stop|buy market|sell market","entry":number,"sl":number,"tp1":number,"tp2":number},"reason":"maks 3 kalimat bahasa Indonesia, TANPA angka entry/SL/TP"}"""
+{"chart_valid":true|false,"last_price":number,"tf":[{"tf":"H4","bias":"bullish|bearish|range","note":"maks 12 kata"},{"tf":"H1","bias":"...","note":"..."},{"tf":"M15","bias":"...","note":"..."}],"prob_buy":0-100,"prob_sell":0-100,"signal":"BUY|SELL|WAIT","setup":{"side":"BUY|SELL","order":"buy limit|sell limit|buy stop|sell stop|buy market|sell market","entry":number,"sl":number,"tp1":number,"tp2":number,"trigger":"syarat konkret maks 20 kata"},"reason":"maks 3 kalimat bahasa Indonesia, TANPA angka entry/SL/TP"}"""
 
 sessions = {}   # chat_id -> {"files": [], "ts": float, "status": msg_id, "warned": bool}
 lock = threading.Lock()
@@ -116,7 +116,8 @@ def get_setup(sym, s, pb, ps):
     if last > 0 and abs(e - last) / last > MAX_DIST[sym]:
         return None
     return {"side": side, "order": str(st.get("order", f"{side.lower()} limit")),
-            "entry": e, "sl": sl, "tp1": tp1, "tp2": tp2, "rr": abs(tp1 - e) / abs(e - sl)}
+            "entry": e, "sl": sl, "tp1": tp1, "tp2": tp2, "rr": abs(tp1 - e) / abs(e - sl),
+            "trigger": str(st.get("trigger", "")).strip()}
 
 
 def decide(sym, s):
@@ -132,7 +133,7 @@ def decide(sym, s):
     setup = get_setup(sym, s, pb, ps)
     sig = str(s.get("signal", "WAIT")).upper()
     if sig not in ("BUY", "SELL"):
-        return "WAIT", "belum ada konfirmasi entry", setup, pb, ps
+        return "WAIT", "syarat trigger belum terpenuhi", setup, pb, ps
     if (pb if sig == "BUY" else ps) < MIN_PROB:
         return "WAIT", f"peluang {sig} < {MIN_PROB}%", setup, pb, ps
     if setup is None or setup["side"] != sig:
@@ -149,6 +150,7 @@ def setup_lines(st):
         f"🛑 SL: <code>{st['sl']:g}</code>\n"
         f"🎯 TP1: <code>{st['tp1']:g}</code> (RR {st['rr']:.1f})\n"
         f"🎯 TP2: <code>{st['tp2']:g}</code>"
+        + (f"\n⏳ Trigger: {html.escape(st['trigger'])}" if st["trigger"] else "")
     )
 
 
