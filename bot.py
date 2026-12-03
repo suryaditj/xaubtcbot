@@ -1,4 +1,4 @@
-import os, re, json, time, base64, html, sys
+import os, re, json, time, base64, html, threading
 import requests
 from concurrent.futures import ThreadPoolExecutor
 
@@ -13,23 +13,29 @@ DEADLINE = float(os.getenv("DEADLINE", time.time() + 17400))
 
 API = f"https://api.telegram.org/bot{TG_TOKEN}"
 SYMS = ["XAUUSD", "BTCUSD"]
-MAX_DIST = {"XAUUSD": 0.02, "BTCUSD": 0.03}  # jarak maks entry dari harga terakhir di chart
-MIN_RR, MIN_CONF = 1.5, 70
+N_PHOTOS = 3                 # wajib tepat 3 foto (3 timeframe)
+SESSION_TTL = 1800           # sesi foto kedaluwarsa 30 menit
+MAX_DIST = {"XAUUSD": 0.02, "BTCUSD": 0.03}
+MIN_RR, MIN_PROB = 1.5, 65   # sinyal hanya bila peluang sisi dominan >= 65%
 
-SYSTEM = """Kamu analis trading profesional (price action + SMC). Kamu menerima SATU foto chart candlestick dan nama market.
+SYSTEM = """Kamu analis trading profesional (price action + SMC). Kamu menerima TIGA foto chart candlestick dari market yang sama dengan timeframe berbeda (urutan gambar acak) dan nama market.
 Langkah:
-1) Deteksi timeframe dari label chart (mis. M5, M15, H1, H4). Jika tidak terlihat, perkirakan dari jarak candle/sumbu waktu.
-2) Baca harga terakhir dari sumbu harga/label harga.
-3) Analisa struktur: tren, HH/HL/LH/LL, BOS/CHoCH, supply/demand, liquidity sweep, support/resistance, premium/discount. Gunakan juga indikator/gambar zona yang ada di chart.
-4) Putuskan sinyal sesuai timeframe yang terdeteksi.
+1) Deteksi timeframe tiap gambar dari label/sumbu waktu (mis. M5, M15, H1, H4, D1). Urutkan mental dari HTF ke LTF.
+2) Baca harga terakhir dari sumbu/label harga.
+3) HTF: bias & tren utama. TF tengah: struktur (HH/HL/LH/LL, BOS/CHoCH, supply/demand, liquidity). LTF: konfirmasi & presisi entry. Gunakan juga indikator/zona yang tergambar.
+4) Gabungkan ketiganya (confluence) menjadi peluang BUY vs SELL sesuai keadaan market saat ini.
 Aturan ketat:
-- BUY/SELL hanya bila struktur jelas dan ada konfirmasi. Jika sideways/tidak jelas/berlawanan arah -> WAIT.
+- prob_buy + prob_sell = 100. Jika TF saling bertentangan atau market sideways, peluang dibuat mendekati seimbang dan signal=WAIT.
+- BUY/SELL hanya bila sisi dominan searah HTF + struktur dan ada konfirmasi di LTF.
 - SL di balik struktur/zona invalidasi. TP1 & TP2 di level likuiditas/zona berlawanan. RR TP1 minimal 1.5.
 - Semua harga harus sesuai skala sumbu chart. Jangan mengarang angka yang tidak terbaca.
-- Jika gambar bukan chart atau jelas tidak sesuai market yang dipilih, set chart_valid=false dan signal=WAIT.
+- Jika gambar bukan chart, bukan market yang sama, atau dua gambar punya timeframe sama, set chart_valid=false dan signal=WAIT.
 - Jawab HANYA JSON valid tanpa teks lain:
-{"chart_valid":true|false,"timeframe":"M15","last_price":number,"bias":"bullish|bearish|range","signal":"BUY|SELL|WAIT","entry":number,"sl":number,"tp1":number,"tp2":number,"confidence":0-100,"reason":"maks 3 kalimat bahasa Indonesia"}
+{"chart_valid":true|false,"last_price":number,"tf":[{"tf":"H4","bias":"bullish|bearish|range","note":"maks 12 kata"},{"tf":"H1","bias":"...","note":"..."},{"tf":"M15","bias":"...","note":"..."}],"prob_buy":0-100,"prob_sell":0-100,"signal":"BUY|SELL|WAIT","entry":number,"sl":number,"tp1":number,"tp2":number,"reason":"maks 3 kalimat bahasa Indonesia"}
 Untuk WAIT isi entry/sl/tp dengan 0."""
+
+sessions = {}   # chat_id -> {"files": [], "ts": float, "status": msg_id, "warned": bool}
+lock = threading.Lock()
 
 
 def retry(fn, tries=3, delay=8):
@@ -63,25 +69,22 @@ def download(file_id):
     return r.content, mime
 
 
-def ask_ai(sym, img, mime):
-    b64 = base64.b64encode(img).decode()
+def ask_ai(sym, imgs):
+    content = [{"type": "text", "text": f"Market: {sym}. Berikut {len(imgs)} chart dengan timeframe berbeda. Analisa gabungan dan beri JSON."}]
+    for img, mime in imgs:
+        b64 = base64.b64encode(img).decode()
+        content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
     payload = {
         "model": AI_MODEL,
-        "messages": [
-            {"role": "system", "content": SYSTEM},
-            {"role": "user", "content": [
-                {"type": "text", "text": f"Market: {sym}. Analisa chart ini dan beri sinyal JSON."},
-                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
-            ]},
-        ],
+        "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": content}],
         "temperature": 0.2,
-        "max_tokens": 1200,
+        "max_tokens": 1500,
     }
     r = requests.post(
         AI_BASE_URL + AI_ENDPOINT,
         headers={"Authorization": f"Bearer {AI_API_KEY}", "Content-Type": "application/json"},
         json=payload,
-        timeout=180,
+        timeout=240,
     )
     if r.status_code != 200:
         raise RuntimeError(f"AI HTTP {r.status_code}: {r.text[:200]}")
@@ -97,58 +100,90 @@ def num(v):
 
 
 def validate(sym, s):
+    """return (signal, note, rr, prob_buy, prob_sell)"""
     if s.get("chart_valid") is False:
-        return "WAIT", f"gambar bukan chart / tidak sesuai {sym}", 0.0
+        return "WAIT", "gambar bukan chart / TF sama / beda market", 0.0, None, None
+    try:
+        pb, ps = num(s["prob_buy"]), num(s["prob_sell"])
+        tot = pb + ps
+        pb = round(pb / tot * 100)
+        ps = 100 - pb
+    except Exception:
+        return "WAIT", "peluang tidak terbaca", 0.0, None, None
     sig = str(s.get("signal", "WAIT")).upper()
     if sig not in ("BUY", "SELL"):
-        return "WAIT", "", 0.0
+        return "WAIT", "", 0.0, pb, ps
+    if (pb if sig == "BUY" else ps) < MIN_PROB:
+        return "WAIT", f"peluang {sig} < {MIN_PROB}%", 0.0, pb, ps
     try:
         e, sl, tp1, tp2 = (num(s[k]) for k in ("entry", "sl", "tp1", "tp2"))
-        conf = float(s.get("confidence", 0))
         last = num(s.get("last_price", e))
     except Exception:
-        return "WAIT", "angka tidak terbaca", 0.0
+        return "WAIT", "angka tidak terbaca", 0.0, pb, ps
     ok = (sl < e < tp1 <= tp2) if sig == "BUY" else (tp2 <= tp1 < e < sl)
     if not ok:
-        return "WAIT", "level SL/TP tidak logis", 0.0
+        return "WAIT", "level SL/TP tidak logis", 0.0, pb, ps
     rr = abs(tp1 - e) / abs(e - sl)
     if rr < MIN_RR:
-        return "WAIT", f"RR {rr:.2f} < {MIN_RR}", rr
-    if conf < MIN_CONF:
-        return "WAIT", f"confidence {conf:.0f} < {MIN_CONF}", rr
+        return "WAIT", f"RR {rr:.2f} < {MIN_RR}", rr, pb, ps
     if last > 0 and abs(e - last) / last > MAX_DIST[sym]:
-        return "WAIT", "entry terlalu jauh dari harga", rr
-    return sig, "", rr
+        return "WAIT", "entry terlalu jauh dari harga", rr, pb, ps
+    return sig, "", rr, pb, ps
 
 
 def format_msg(sym, s):
-    sig, note, rr = validate(sym, s)
-    tf = html.escape(str(s.get("timeframe", "?")))
-    bias = html.escape(str(s.get("bias", "-")))
+    sig, note, rr, pb, ps = validate(sym, s)
+    lines = [f"📊 <b>{sym}</b> — Analisa 3 TF", f"Harga: {html.escape(str(s.get('last_price', '-')))}"]
+    for t in s.get("tf", [])[:3]:
+        b = str(t.get("bias", "")).lower()
+        ic = "🟢" if b.startswith("bull") else "🔴" if b.startswith("bear") else "⚪"
+        lines.append(f"{ic} {html.escape(str(t.get('tf', '?')))}: {html.escape(b)} — {html.escape(str(t.get('note', '')))}")
+    if pb is not None:
+        lines.append(f"\n🎯 Peluang: <b>BUY {pb}%</b> | <b>SELL {ps}%</b>")
     reason = html.escape(str(s.get("reason", "-")))
-    last = s.get("last_price", "-")
     if sig == "WAIT":
         extra = f"\nCatatan: {html.escape(note)}" if note else ""
-        return f"⚪ <b>WAIT {sym}</b> ({tf})\nHarga: {last} | Bias: {bias}\n{reason}{extra}"
-    icon = "🟢" if sig == "BUY" else "🔴"
-    return (
-        f"{icon} <b>{sig} {sym}</b> ({tf})\n"
-        f"Harga: {last} | Bias: {bias}\n"
-        f"Entry: <code>{num(s['entry']):g}</code>\n"
-        f"SL: <code>{num(s['sl']):g}</code>\n"
-        f"TP1: <code>{num(s['tp1']):g}</code>\n"
-        f"TP2: <code>{num(s['tp2']):g}</code>\n"
-        f"RR: {rr:.2f} | Confidence: {s.get('confidence', 0)}%\n\n{reason}\n\n"
-        f"⚠️ Bukan saran finansial. Gunakan manajemen risiko."
-    )
+        lines.append(f"\n⚪ <b>WAIT</b>\n{reason}{extra}")
+    else:
+        icon = "🟢" if sig == "BUY" else "🔴"
+        lines.append(
+            f"\n{icon} <b>{sig} {sym}</b>\n"
+            f"Entry: <code>{num(s['entry']):g}</code>\n"
+            f"SL: <code>{num(s['sl']):g}</code>\n"
+            f"TP1: <code>{num(s['tp1']):g}</code>\n"
+            f"TP2: <code>{num(s['tp2']):g}</code>\n"
+            f"RR: {rr:.2f}\n\n{reason}"
+        )
+    lines.append("\n⚠️ Bukan saran finansial. Gunakan manajemen risiko.")
+    return "\n".join(lines)
 
 
-def allowed(msg):
-    return msg["chat"]["id"] in ALLOWED or msg.get("from", {}).get("id") in ALLOWED
+def allowed(msg, user_id=None):
+    return msg["chat"]["id"] in ALLOWED or (user_id or msg.get("from", {}).get("id")) in ALLOWED
+
+
+KB = {"inline_keyboard": [[
+    {"text": "🥇 XAUUSD", "callback_data": "XAUUSD"},
+    {"text": "₿ BTCUSD", "callback_data": "BTCUSD"},
+]]}
+
+
+def send(cid, text, **kw):
+    return tg("sendMessage", json={"chat_id": cid, "text": text, "parse_mode": "HTML", **kw})
 
 
 def on_message(m):
     if not allowed(m):
+        return
+    cid = m["chat"]["id"]
+    text = str(m.get("text", ""))
+    if text.startswith("/reset"):
+        with lock:
+            sessions.pop(cid, None)
+        send(cid, f"Direset. Kirim {N_PHOTOS} foto chart (3 timeframe).")
+        return
+    if text.startswith("/start"):
+        send(cid, f"Kirim <b>{N_PHOTOS} foto chart</b> (3 timeframe berbeda, 1 market), lalu pilih XAUUSD / BTCUSD.\n/reset untuk mengulang.")
         return
     fid = None
     if m.get("photo"):
@@ -156,24 +191,40 @@ def on_message(m):
     elif m.get("document") and str(m["document"].get("mime_type", "")).startswith("image/"):
         fid = m["document"]["file_id"]
     if not fid:
-        if str(m.get("text", "")).startswith("/start"):
-            tg("sendMessage", json={"chat_id": m["chat"]["id"], "text": "Kirim foto chart, lalu pilih market."})
         return
-    kb = {"inline_keyboard": [[
-        {"text": "🥇 XAUUSD", "callback_data": "XAUUSD"},
-        {"text": "₿ BTCUSD", "callback_data": "BTCUSD"},
-    ]]}
-    tg("sendMessage", json={
-        "chat_id": m["chat"]["id"],
-        "text": "Pilih market untuk chart ini:",
-        "reply_to_message_id": m["message_id"],
-        "reply_markup": kb,
-    })
+
+    warn = False
+    with lock:
+        s = sessions.get(cid)
+        if not s or time.time() - s["ts"] > SESSION_TTL:
+            s = sessions[cid] = {"files": [], "ts": time.time(), "status": None, "warned": False}
+        if len(s["files"]) >= N_PHOTOS:
+            warn, s["warned"] = (not s["warned"]), True
+            n = None
+        else:
+            s["files"].append(fid)
+            s["ts"] = time.time()
+            n = len(s["files"])
+        status = s["status"]
+    if n is None:
+        if warn:
+            send(cid, f"Sudah {N_PHOTOS} foto. Pilih market di atas atau kirim /reset.")
+        return
+    full = n == N_PHOTOS
+    txt = f"✅ {N_PHOTOS} foto lengkap. Pilih market:" if full else f"📷 Foto {n}/{N_PHOTOS} diterima. Kirim {N_PHOTOS - n} lagi."
+    kw = {"reply_markup": KB} if full else {}
+    if status is None:
+        res = send(cid, txt, **kw)
+        with lock:
+            if cid in sessions:
+                sessions[cid]["status"] = res["message_id"]
+    else:
+        tg("editMessageText", json={"chat_id": cid, "message_id": status, "text": txt, "parse_mode": "HTML", **kw})
 
 
 def on_callback(cb):
     msg = cb["message"]
-    if not allowed(msg) and cb["from"]["id"] not in ALLOWED:
+    if not allowed(msg, cb["from"]["id"]):
         return
     sym = cb.get("data")
     if sym not in SYMS:
@@ -182,24 +233,25 @@ def on_callback(cb):
         tg("answerCallbackQuery", json={"callback_query_id": cb["id"]})
     except Exception:
         pass
-    chat_id, mid = msg["chat"]["id"], msg["message_id"]
+    cid, mid = msg["chat"]["id"], msg["message_id"]
 
     def edit(text):
-        tg("editMessageText", json={"chat_id": chat_id, "message_id": mid, "text": text, "parse_mode": "HTML"})
+        tg("editMessageText", json={"chat_id": cid, "message_id": mid, "text": text, "parse_mode": "HTML"})
 
-    orig = msg.get("reply_to_message") or {}
-    fid = None
-    if orig.get("photo"):
-        fid = orig["photo"][-1]["file_id"]
-    elif orig.get("document"):
-        fid = orig["document"]["file_id"]
-    if not fid:
-        edit("Chart tidak ditemukan. Kirim ulang fotonya.")
+    with lock:
+        s = sessions.get(cid)
+        if s and len(s["files"]) == N_PHOTOS and time.time() - s["ts"] <= SESSION_TTL:
+            files = s["files"]
+            sessions.pop(cid)
+        else:
+            files = None
+    if files is None:
+        edit(f"Foto belum lengkap atau kedaluwarsa. Kirim {N_PHOTOS} foto chart.")
         return
-    edit(f"⏳ Menganalisa {sym}...")
+    edit(f"⏳ Menganalisa {sym} ({N_PHOTOS} TF)...")
     try:
-        img, mime = retry(lambda: download(fid))
-        s = retry(lambda: ask_ai(sym, img, mime))
+        imgs = [retry(lambda f=f: download(f)) for f in files]
+        s = retry(lambda: ask_ai(sym, imgs))
         edit(format_msg(sym, s))
     except Exception as e:
         print(f"ERR {sym}: {e}", flush=True)
@@ -229,11 +281,11 @@ def main():
         for u in ups:
             offset = u["update_id"] + 1
             if "message" in u:
-                pool.submit(safe, on_message, u["message"])
+                safe(on_message, u["message"])   # berurutan agar urutan foto terjaga
             elif "callback_query" in u:
                 pool.submit(safe, on_callback, u["callback_query"])
     pool.shutdown(wait=True)
-    if offset:  # konfirmasi update terakhir agar tidak diproses ulang
+    if offset:
         try:
             tg("getUpdates", json={"offset": offset, "timeout": 0})
         except Exception:
