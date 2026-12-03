@@ -16,7 +16,7 @@ SYMS = ["XAUUSD", "BTCUSD"]
 N_PHOTOS = 3                 # wajib tepat 3 foto (3 timeframe)
 SESSION_TTL = 1800           # sesi foto kedaluwarsa 30 menit
 MAX_DIST = {"XAUUSD": 0.02, "BTCUSD": 0.03}
-MIN_RR, MIN_PROB = 1.5, 65   # sinyal hanya bila peluang sisi dominan >= 65%
+MIN_RR, MIN_PROB = 1.5, 65   # eksekusi hanya bila peluang sisi dominan >= 65% dan RR >= 1.5
 
 SYSTEM = """Kamu analis trading profesional (price action + SMC). Kamu menerima TIGA foto chart candlestick dari market yang sama dengan timeframe berbeda (urutan gambar acak) dan nama market.
 Langkah:
@@ -25,14 +25,14 @@ Langkah:
 3) HTF: bias & tren utama. TF tengah: struktur (HH/HL/LH/LL, BOS/CHoCH, supply/demand, liquidity). LTF: konfirmasi & presisi entry. Gunakan juga indikator/zona yang tergambar.
 4) Gabungkan ketiganya (confluence) menjadi peluang BUY vs SELL sesuai keadaan market saat ini.
 Aturan ketat:
-- prob_buy + prob_sell = 100. Jika TF saling bertentangan atau market sideways, peluang dibuat mendekati seimbang dan signal=WAIT.
-- BUY/SELL hanya bila sisi dominan searah HTF + struktur dan ada konfirmasi di LTF.
+- prob_buy + prob_sell = 100. Jika TF saling bertentangan atau market sideways, peluang dibuat mendekati seimbang.
+- signal = keputusan eksekusi SEKARANG. BUY/SELL hanya bila sisi dominan searah HTF + struktur dan ada konfirmasi di LTF; selain itu WAIT.
+- setup = rencana terbaik untuk sisi dengan peluang lebih besar. SELALU isi setup walau signal=WAIT (sebagai skenario bersyarat), dengan tipe order (limit/stop/market) yang paling masuk akal.
 - SL di balik struktur/zona invalidasi. TP1 & TP2 di level likuiditas/zona berlawanan. RR TP1 minimal 1.5.
 - Semua harga harus sesuai skala sumbu chart. Jangan mengarang angka yang tidak terbaca.
 - Jika gambar bukan chart, bukan market yang sama, atau dua gambar punya timeframe sama, set chart_valid=false dan signal=WAIT.
 - Jawab HANYA JSON valid tanpa teks lain:
-{"chart_valid":true|false,"last_price":number,"tf":[{"tf":"H4","bias":"bullish|bearish|range","note":"maks 12 kata"},{"tf":"H1","bias":"...","note":"..."},{"tf":"M15","bias":"...","note":"..."}],"prob_buy":0-100,"prob_sell":0-100,"signal":"BUY|SELL|WAIT","entry":number,"sl":number,"tp1":number,"tp2":number,"reason":"maks 3 kalimat bahasa Indonesia"}
-Untuk WAIT isi entry/sl/tp dengan 0."""
+{"chart_valid":true|false,"last_price":number,"tf":[{"tf":"H4","bias":"bullish|bearish|range","note":"maks 12 kata"},{"tf":"H1","bias":"...","note":"..."},{"tf":"M15","bias":"...","note":"..."}],"prob_buy":0-100,"prob_sell":0-100,"signal":"BUY|SELL|WAIT","setup":{"side":"BUY|SELL","order":"buy limit|sell limit|buy stop|sell stop|buy market|sell market","entry":number,"sl":number,"tp1":number,"tp2":number},"reason":"maks 3 kalimat bahasa Indonesia, TANPA angka entry/SL/TP"}"""
 
 sessions = {}   # chat_id -> {"files": [], "ts": float, "status": msg_id, "warned": bool}
 lock = threading.Lock()
@@ -99,40 +99,61 @@ def num(v):
     return float(str(v).replace(",", ""))
 
 
-def validate(sym, s):
-    """return (signal, note, rr, prob_buy, prob_sell)"""
-    if s.get("chart_valid") is False:
-        return "WAIT", "gambar bukan chart / TF sama / beda market", 0.0, None, None
+def get_setup(sym, s, pb, ps):
+    """Rencana entry/SL/TP untuk sisi dominan; None bila tidak valid."""
+    st = s.get("setup") or {}
+    side = str(st.get("side", "")).upper()
+    if side not in ("BUY", "SELL"):
+        side = "BUY" if pb >= ps else "SELL"
     try:
-        pb, ps = num(s["prob_buy"]), num(s["prob_sell"])
-        tot = pb + ps
-        pb = round(pb / tot * 100)
-        ps = 100 - pb
-    except Exception:
-        return "WAIT", "peluang tidak terbaca", 0.0, None, None
-    sig = str(s.get("signal", "WAIT")).upper()
-    if sig not in ("BUY", "SELL"):
-        return "WAIT", "", 0.0, pb, ps
-    if (pb if sig == "BUY" else ps) < MIN_PROB:
-        return "WAIT", f"peluang {sig} < {MIN_PROB}%", 0.0, pb, ps
-    try:
-        e, sl, tp1, tp2 = (num(s[k]) for k in ("entry", "sl", "tp1", "tp2"))
+        e, sl, tp1, tp2 = (num(st[k]) for k in ("entry", "sl", "tp1", "tp2"))
         last = num(s.get("last_price", e))
     except Exception:
-        return "WAIT", "angka tidak terbaca", 0.0, pb, ps
-    ok = (sl < e < tp1 <= tp2) if sig == "BUY" else (tp2 <= tp1 < e < sl)
+        return None
+    ok = (sl < e < tp1 <= tp2) if side == "BUY" else (tp2 <= tp1 < e < sl)
     if not ok:
-        return "WAIT", "level SL/TP tidak logis", 0.0, pb, ps
-    rr = abs(tp1 - e) / abs(e - sl)
-    if rr < MIN_RR:
-        return "WAIT", f"RR {rr:.2f} < {MIN_RR}", rr, pb, ps
+        return None
     if last > 0 and abs(e - last) / last > MAX_DIST[sym]:
-        return "WAIT", "entry terlalu jauh dari harga", rr, pb, ps
-    return sig, "", rr, pb, ps
+        return None
+    return {"side": side, "order": str(st.get("order", f"{side.lower()} limit")),
+            "entry": e, "sl": sl, "tp1": tp1, "tp2": tp2, "rr": abs(tp1 - e) / abs(e - sl)}
+
+
+def decide(sym, s):
+    """return (signal, note, setup, prob_buy, prob_sell)"""
+    if s.get("chart_valid") is False:
+        return "WAIT", "gambar bukan chart / TF sama / beda market", None, None, None
+    try:
+        pb, ps = num(s["prob_buy"]), num(s["prob_sell"])
+        pb = round(pb / (pb + ps) * 100)
+        ps = 100 - pb
+    except Exception:
+        return "WAIT", "peluang tidak terbaca", None, None, None
+    setup = get_setup(sym, s, pb, ps)
+    sig = str(s.get("signal", "WAIT")).upper()
+    if sig not in ("BUY", "SELL"):
+        return "WAIT", "belum ada konfirmasi entry", setup, pb, ps
+    if (pb if sig == "BUY" else ps) < MIN_PROB:
+        return "WAIT", f"peluang {sig} < {MIN_PROB}%", setup, pb, ps
+    if setup is None or setup["side"] != sig:
+        return "WAIT", "level entry/SL/TP tidak valid", setup, pb, ps
+    if setup["rr"] < MIN_RR:
+        return "WAIT", f"RR {setup['rr']:.2f} < {MIN_RR}", setup, pb, ps
+    return sig, "", setup, pb, ps
+
+
+def setup_lines(st):
+    ic = "🟢" if st["side"] == "BUY" else "🔴"
+    return (
+        f"{ic} Entry: {html.escape(st['order'])} di <code>{st['entry']:g}</code>\n"
+        f"🛑 SL: <code>{st['sl']:g}</code>\n"
+        f"🎯 TP1: <code>{st['tp1']:g}</code> (RR {st['rr']:.1f})\n"
+        f"🎯 TP2: <code>{st['tp2']:g}</code>"
+    )
 
 
 def format_msg(sym, s):
-    sig, note, rr, pb, ps = validate(sym, s)
+    sig, note, st, pb, ps = decide(sym, s)
     lines = [f"📊 <b>{sym}</b> — Analisa 3 TF", f"Harga: {html.escape(str(s.get('last_price', '-')))}"]
     for t in s.get("tf", [])[:3]:
         b = str(t.get("bias", "")).lower()
@@ -142,18 +163,14 @@ def format_msg(sym, s):
         lines.append(f"\n🎯 Peluang: <b>BUY {pb}%</b> | <b>SELL {ps}%</b>")
     reason = html.escape(str(s.get("reason", "-")))
     if sig == "WAIT":
-        extra = f"\nCatatan: {html.escape(note)}" if note else ""
-        lines.append(f"\n⚪ <b>WAIT</b>\n{reason}{extra}")
+        lines.append(f"\n⚪ <b>WAIT</b>\n{reason}")
+        if st:
+            lines.append(f"\n📌 <b>Peluang {st['side']}</b> (skenario, tunggu konfirmasi):\n{setup_lines(st)}")
+        if note:
+            lines.append(f"\nℹ️ Catatan: {html.escape(note)}")
     else:
         icon = "🟢" if sig == "BUY" else "🔴"
-        lines.append(
-            f"\n{icon} <b>{sig} {sym}</b>\n"
-            f"Entry: <code>{num(s['entry']):g}</code>\n"
-            f"SL: <code>{num(s['sl']):g}</code>\n"
-            f"TP1: <code>{num(s['tp1']):g}</code>\n"
-            f"TP2: <code>{num(s['tp2']):g}</code>\n"
-            f"RR: {rr:.2f}\n\n{reason}"
-        )
+        lines.append(f"\n{icon} <b>{sig} {sym}</b>\n{setup_lines(st)}\n\n{reason}")
     lines.append("\n⚠️ Bukan saran finansial. Gunakan manajemen risiko.")
     return "\n".join(lines)
 
